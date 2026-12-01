@@ -61,6 +61,12 @@ WASTE_PLAYBOOK: dict[int, dict[str, Any]] = {
         "advice": "Cap subagent cost and prefer read-only Flash-Lite delegation.",
         "command": "ogy config set subagents.privacy_mode tier1_only",
     },
+    9: {
+        "severity": 68,
+        "label": "Subagent Backend Mismatch",
+        "advice": "Offload short read-only agy -p calls to Gemini API Flash-Lite to preserve OAuth 5h/7d quotas.",
+        "command": "ogy delegate --backend api \"<task>\"",
+    },
 }
 
 
@@ -204,12 +210,16 @@ def _query_roi_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         conn,
         """
         SELECT
-          COUNT(*) AS runs,
-          COALESCE(SUM(input_tokens + output_tokens + thought_tokens), 0) AS tokens,
-          COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
+          COALESCE(SUM(CASE WHEN tier != 'oauth_headless' THEN 1 ELSE 0 END), 0) AS runs,
+          COALESCE(SUM(CASE WHEN tier != 'oauth_headless' THEN input_tokens + output_tokens + thought_tokens ELSE 0 END), 0) AS tokens,
+          COALESCE(SUM(CASE WHEN tier != 'oauth_headless' THEN thought_tokens ELSE 0 END), 0) AS thought_tokens,
           COALESCE(SUM(CASE WHEN tier = 'free' THEN 1 ELSE 0 END), 0) AS free_runs,
-          COALESCE(SUM(CASE WHEN tier != 'free' THEN 1 ELSE 0 END), 0) AS tier1_runs,
-          COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+          COALESCE(SUM(CASE WHEN tier NOT IN ('free', 'oauth_headless') THEN 1 ELSE 0 END), 0) AS tier1_runs,
+          COALESCE(SUM(CASE WHEN tier != 'oauth_headless' THEN cost_usd ELSE 0.0 END), 0.0) AS cost_usd,
+          COALESCE(SUM(CASE WHEN tier = 'oauth_headless' THEN 1 ELSE 0 END), 0) AS headless_runs,
+          COALESCE(SUM(CASE WHEN tier = 'oauth_headless' THEN input_tokens + output_tokens + thought_tokens ELSE 0 END), 0) AS headless_tokens,
+          COALESCE(SUM(CASE WHEN tier = 'oauth_headless' THEN thought_tokens ELSE 0 END), 0) AS headless_thought_tokens,
+          COALESCE(SUM(CASE WHEN tier = 'oauth_headless' THEN cost_usd ELSE 0.0 END), 0.0) AS headless_cost_usd
         FROM subagent_runs
         """,
     )
@@ -224,6 +234,12 @@ def _query_roi_summary(conn: sqlite3.Connection) -> dict[str, Any]:
             "free_runs": int(sr["free_runs"] or 0) if sr else 0,
             "tier1_runs": int(sr["tier1_runs"] or 0) if sr else 0,
             "cost_usd": float(sr["cost_usd"] or 0.0) if sr else 0.0,
+        },
+        "headless_subagents": {
+            "runs": int(sr["headless_runs"] or 0) if sr else 0,
+            "tokens": int(sr["headless_tokens"] or 0) if sr else 0,
+            "thought_tokens": int(sr["headless_thought_tokens"] or 0) if sr else 0,
+            "cost_usd": float(sr["headless_cost_usd"] or 0.0) if sr else 0.0,
         },
     }
 
@@ -303,6 +319,20 @@ def render_stats_report(conn: sqlite3.Connection, sessions_data: list[dict[str, 
             f"${sub['cost_usd']:.4f}",
         ]]
         lines.append(_render_table(sub_headers, sub_rows, right_align={0, 1, 2, 3, 4, 5}))
+
+    # Block 3: Subagents Headless (OAuth agy -p — shown when recorded)
+    hsub = roi.get("headless_subagents") or {}
+    if int(hsub.get("runs") or 0) > 0:
+        lines.append("")
+        lines.append(_c("Subagents Headless (OAuth agy -p)", "1;37"))
+        h_headers = ["Runs", "Thought Tok", "Total Tokens", "Est. OAuth Equiv (USD)"]
+        h_rows = [[
+            str(hsub["runs"]),
+            _fmt_tokens(int(hsub["thought_tokens"])),
+            _fmt_tokens(int(hsub["tokens"])),
+            f"${float(hsub['cost_usd']):.4f}",
+        ]]
+        lines.append(_render_table(h_headers, h_rows, right_align={0, 1, 2, 3}))
 
     return "\n".join(lines)
 

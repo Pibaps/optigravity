@@ -844,6 +844,31 @@ def detect_waste(conn: sqlite3.Connection, *, session_id: str | None = None) -> 
             "detail": f"status={r['status']} sub_cost={r['subagent_cost_usd']} total_cost={r['total_cost_usd']}",
         })
 
+    # 9. Lightweight OAuth headless subagents that could use Gemini API Flash-Lite
+    sr_filter = "AND sr.parent_session_id = ?" if session_id else ""
+    rows = query_all(
+        conn,
+        f"""
+        SELECT sr.run_id, COALESCE(sr.parent_session_id, sr.run_id) AS sid,
+               sr.model_id, sr.step, sr.input_tokens, sr.output_tokens, sr.cost_usd
+        FROM subagent_runs sr
+        WHERE sr.tier = 'oauth_headless'
+          AND sr.status = 'done'
+          AND sr.step <= 2
+          AND (sr.input_tokens + sr.output_tokens) > 0
+          AND (sr.input_tokens + sr.output_tokens) <= 15000
+          {sr_filter}
+        """,
+        params,
+    )
+    for r in rows:
+        findings.append({
+            "waste_id": 9,
+            "kind": "subagent_backend_mismatch",
+            "session_id": r["sid"],
+            "detail": f"run={r['run_id'][:12]} model={r['model_id']} steps={r['step']} tok={r['input_tokens'] + r['output_tokens']}",
+        })
+
     return findings
 
 

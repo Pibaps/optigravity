@@ -28,8 +28,8 @@ _HIGH_RISK_TOOLS = frozenset({"execute", "delete", "run_command", "bash", "shell
 _MED_RISK_TOOLS = frozenset({"edit", "write", "edit_file", "write_file", "write_to_file", "replace_file_content"})
 
 
-class DiffPreviewModal(ModalScreen[None]):
-    """Fullscreen preview modal for large diffs, commands, or pasted blocks."""
+class DiffPreviewModal(ModalScreen[dict[str, Any] | None]):
+    """Fullscreen preview modal for large diffs, commands, pasted blocks, or worktree `.patch` review."""
 
     BINDINGS = [
         Binding("escape", "close", "Close", show=False, priority=True),
@@ -37,19 +37,80 @@ class DiffPreviewModal(ModalScreen[None]):
         Binding("f", "close", "Close", show=False),
     ]
 
-    def __init__(self, title: str, content: Text | str, *, lang: str = "fr") -> None:
+    def __init__(
+        self,
+        title: str,
+        content: Text | str,
+        *,
+        lang: str = "fr",
+        patch_path: str | None = None,
+        repo_root: str | None = None,
+        summary: str = "",
+    ) -> None:
         super().__init__()
         self._title = title
         self._content = content
         self.lang = lang
+        self._patch_path = patch_path
+        self._repo_root = repo_root
+        self._summary = summary
 
     def compose(self) -> ComposeResult:
         with Container(id="diff-fullscreen-dialog"):
             yield Static(self._title, classes="modal-title", markup=False)
+            if self._patch_path:
+                yield Static(f"Patch: {self._patch_path}", id="diff-patch-status", markup=False)
             with VerticalScroll(id="diff-fullscreen-scroll"):
                 yield Static(self._content)
             with Horizontal(classes="modal-buttons"):
+                if self._patch_path and self._repo_root:
+                    yield Button(
+                        "Vérifier (git apply --check)" if self.lang == "fr" else "Check (git apply --check)",
+                        id="diff-check-patch-btn",
+                        variant="default",
+                    )
+                    yield Button(
+                        "Appliquer le patch" if self.lang == "fr" else "Apply patch",
+                        id="diff-apply-patch-btn",
+                        variant="success",
+                    )
+                if self._summary:
+                    yield Button(
+                        "Insérer résumé" if self.lang == "fr" else "Insert summary",
+                        id="diff-insert-summary-btn",
+                        variant="primary",
+                    )
                 yield Button(t(self.lang, "glossary_close"), id="diff-close-btn")
+
+    @on(Button.Pressed, "#diff-check-patch-btn")
+    def _on_check_patch(self) -> None:
+        if not (self._patch_path and self._repo_root):
+            return
+        from ogy_subagents.worktree import apply_approved_patch
+
+        res = apply_approved_patch(self._repo_root, self._patch_path, check_only=True)
+        lbl = self.query_one("#diff-patch-status", Static)
+        if res.get("ok"):
+            lbl.update("✓ git apply --check: OK (clean apply)" if self.lang != "fr" else "✓ git apply --check : OK (applicable proprement)")
+        else:
+            lbl.update(f"✗ git apply --check: {res.get('stderr') or res.get('error')}")
+
+    @on(Button.Pressed, "#diff-apply-patch-btn")
+    def _on_apply_patch(self) -> None:
+        if not (self._patch_path and self._repo_root):
+            return
+        from ogy_subagents.worktree import apply_approved_patch
+
+        res = apply_approved_patch(self._repo_root, self._patch_path, check_only=False)
+        if res.get("ok"):
+            self.dismiss({"action": "applied", "patch_path": self._patch_path, "summary": self._summary})
+        else:
+            lbl = self.query_one("#diff-patch-status", Static)
+            lbl.update(f"✗ git apply: {res.get('stderr') or res.get('error')}")
+
+    @on(Button.Pressed, "#diff-insert-summary-btn")
+    def _on_insert_summary(self) -> None:
+        self.dismiss({"action": "insert_summary", "summary": self._summary, "patch_path": self._patch_path})
 
     @on(Button.Pressed, "#diff-close-btn")
     def action_close(self) -> None:
@@ -482,11 +543,12 @@ class HandoffReviewModal(ModalScreen[str | None]):
 
 
 class DelegationModal(ModalScreen[dict[str, Any] | None]):
-    """User-driven `[D] > 60K` delegation modal (ToS Section 6 compliant).
+    """User-driven `[D] > 60K` delegation modal (Clause 6 runtime-ownership compliant).
 
-    Offers two explicit actions:
-    - `insert_instruction`: insert a structured instruction inviting `agy` to call `ogy_research_repo`.
-    - `run_parallel`: run read-only `ogy_research_repo` in parallel and attach its sourced report to the next prompt.
+    Supports 3 execution backends:
+    - `agy-p`: official `agy -p --mode plan --sandbox` (OAuth Pro/Ultra, 0 API key)
+    - `agy-p-worktree`: isolated `git worktree` edit via `agy -p` returning a `.patch` for review
+    - `api`: read-only `ogy_research_repo` via `ogy-subagents` (Gemini API Flash-Lite, 0 OAuth quota)
     """
 
     BINDINGS = [
@@ -494,14 +556,37 @@ class DelegationModal(ModalScreen[dict[str, Any] | None]):
         Binding("ctrl+enter", "insert_instruction", "Insert", show=False, priority=True),
     ]
 
-    def __init__(self, initial_question: str = "", *, lang: str = "fr") -> None:
+    def __init__(
+        self,
+        initial_question: str = "",
+        *,
+        lang: str = "fr",
+        default_backend: str = "agy-p",
+    ) -> None:
         super().__init__()
         self._initial_question = initial_question.strip()
         self.lang = lang
+        self._default_backend = default_backend if default_backend in ("agy-p", "agy-p-worktree", "api") else "agy-p"
 
     def compose(self) -> ComposeResult:
+        backend_options = [
+            (
+                "agy -p Lecture seule (OAuth, 0 clé API)" if self.lang == "fr" else "agy -p Read-Only (OAuth, 0 API key)",
+                "agy-p",
+            ),
+            (
+                "agy -p Worktree Isolé (OAuth, revue .patch)" if self.lang == "fr" else "agy -p Isolated Worktree (OAuth, .patch review)",
+                "agy-p-worktree",
+            ),
+            (
+                "Gemini API Flash-Lite (MCP, 0 quota OAuth)" if self.lang == "fr" else "Gemini API Flash-Lite (MCP, 0 OAuth quota)",
+                "api",
+            ),
+        ]
         with Container(classes="modal-dialog", id="delegate-dialog"):
             yield Static(t(self.lang, "delegate_modal_title"), classes="modal-title", markup=False)
+            yield Label("Backend :" if self.lang == "fr" else "Backend:", markup=False)
+            yield Select(backend_options, value=self._default_backend, allow_blank=False, id="delegate-backend")
             yield Label(t(self.lang, "delegate_question_label"), markup=False)
             yield TextArea(self._initial_question, id="delegate-question", soft_wrap=True)
             yield Label(t(self.lang, "delegate_scope_label"), markup=False)
@@ -520,7 +605,9 @@ class DelegationModal(ModalScreen[dict[str, Any] | None]):
             return None
         raw_scope = self.query_one("#delegate-scope", Input).value.strip()
         scope_paths = [p.strip() for p in raw_scope.split(",") if p.strip()] if raw_scope else []
-        return {"mode": mode, "question": question, "scope_paths": scope_paths}
+        backend_val = self.query_one("#delegate-backend", Select).value
+        backend = str(backend_val) if backend_val is not None else self._default_backend
+        return {"mode": mode, "question": question, "scope_paths": scope_paths, "backend": backend}
 
     @on(Button.Pressed, "#delegate-insert-btn")
     def action_insert_instruction(self) -> None:

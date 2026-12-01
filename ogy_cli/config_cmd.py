@@ -34,6 +34,9 @@ CONFIG_SCHEMA: dict[str, tuple[str, Any, tuple[Any, ...] | None, str | None]] = 
     "subagents.max_steps": ("int", 8, None, None),
     "subagents.timeout_s": ("float", 45.0, None, None),
     "subagents.worktree_enabled": ("bool", False, None, None),
+    "orchestrator.auto_rotate_red_zone": ("bool", False, None, None),
+    "orchestrator.max_subagent_depth": ("int", 2, None, None),
+    "orchestrator.default_delegate_backend": ("str", "auto", ("auto", "agy-p", "api"), None),
 }
 
 
@@ -74,7 +77,11 @@ def render_default_config_toml(
         'default_model = "gemini-3.5-flash-lite"  # Default Gemini API model for MCP subagents\n'
         "max_steps = 8  # Maximum tool-calling turns for Level 2 read-only subagents\n"
         "timeout_s = 45.0  # Timeout per Level 2 subagent run\n"
-        "worktree_enabled = false  # Opt-in isolated git worktree edits (disabled by default)\n"
+        "worktree_enabled = false  # Opt-in isolated git worktree edits (disabled by default)\n\n"
+        "[orchestrator]\n"
+        "auto_rotate_red_zone = false  # Opt-in automatic clean rotation in Red Zone\n"
+        "max_subagent_depth = 2  # Anti-recursion guard for agy -p subagents\n"
+        'default_delegate_backend = "auto"  # "auto", "agy-p", or "api"\n'
     )
 
 

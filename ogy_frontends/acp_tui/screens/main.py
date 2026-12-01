@@ -2149,14 +2149,127 @@ class MainWorkspaceControllerMixin:
                 self._inflight_tasks.add(task)
                 task.add_done_callback(self._inflight_tasks.discard)
             elif mode == "run_parallel":
-                task = asyncio.create_task(self._run_parallel_delegation(question, scope_paths))
+                backend = str(payload.get("backend") or "agy-p")
+                task = asyncio.create_task(self._run_parallel_delegation(question, scope_paths, backend=backend))
                 self._inflight_tasks.add(task)
                 task.add_done_callback(self._inflight_tasks.discard)
 
-        self.push_screen(DelegationModal(prefill, lang=self.lang), callback=_on_delegated)
+        default_be = "api" if self._get_configured_subagents_service() is not None else "agy-p"
+        self.push_screen(DelegationModal(prefill, lang=self.lang, default_backend=default_be), callback=_on_delegated)
 
-    async def _run_parallel_delegation(self, question: str, scope_paths: list[str]) -> None:
-        """Run read-only `ogy_research_repo` in parallel and attach its sourced report to the next prompt."""
+    async def _run_parallel_delegation(
+        self,
+        question: str,
+        scope_paths: list[str],
+        *,
+        backend: str = "agy-p",
+    ) -> None:
+        """Run delegated subagent (`agy -p`, `agy -p` worktree, or `ogy_research_repo`) without blocking UI."""
+        sid = self.registry.active_session_id or self.client.active_session_id
+
+        if backend == "agy-p":
+            from ogy_core.headless import arun_agy_headless
+
+            self._set_working(True, t(self.lang, "delegate_running"))
+            try:
+                prompt = question if not scope_paths else f"{question}\n\nFocus paths: {', '.join(scope_paths)}"
+                res = await arun_agy_headless(
+                    prompt,
+                    cwd=self.client_config.cwd,
+                    model="gemini-4-neon",
+                    effort="high",
+                    mode="plan",
+                    sandbox=True,
+                    parent_session_id=sid,
+                    tool_name="tui_delegate_agy_p",
+                )
+                self._schedule_telemetry_poll()
+                if not res.ok:
+                    await self._append_notice(t(self.lang, "delegate_failed", err=res.error or res.status), level="err")
+                    return
+                block = (
+                    f"[Subagent report (`agy -p` OAuth read-only) for: {question}]\n"
+                    f"{res.response}\n"
+                    f"[/subagent report]"
+                )
+                ta = self.query_one("#prompt-input", PromptTextArea)
+                ta.text = (ta.text.rstrip() + "\n\n" + block).strip() if ta.text.strip() else block
+                ta.focus()
+                await self._append_notice(t(self.lang, "delegate_done", chars=len(res.response)))
+            except Exception as exc:
+                await self._append_notice(t(self.lang, "delegate_failed", err=exc), level="err")
+            finally:
+                self._set_working(False)
+                self._maybe_trigger_quota_sync(min_interval_s=60.0)
+            return
+
+        if backend == "agy-p-worktree":
+            from ogy_cli.orchestrate import run_delegate
+
+            self._set_working(True, t(self.lang, "delegate_running"))
+            try:
+                prompt = question if not scope_paths else f"{question}\n\nFocus paths: {', '.join(scope_paths)}"
+                res_dict = await asyncio.to_thread(
+                    run_delegate,
+                    prompt,
+                    backend="agy-p",
+                    model="gemini-4-neon",
+                    effort="high",
+                    mode="auto",
+                    sandbox=True,
+                    worktree=True,
+                    cwd=self.client_config.cwd,
+                    parent_session_id=sid,
+                )
+                self._schedule_telemetry_poll()
+                contract = res_dict.get("contract") or {}
+                patch_path = str(contract.get("patch_path") or "")
+                summary = str(contract.get("summary") or "")
+                patch_text = ""
+                if patch_path and Path(patch_path).is_file():
+                    patch_text = await asyncio.to_thread(Path(patch_path).read_text, "utf-8", "replace")
+                preview_body = (
+                    f"Files: {', '.join(contract.get('files_touched') or [])}\n"
+                    f"{contract.get('git_diff_stat') or ''}\n\n"
+                    f"Summary:\n{summary}\n\n"
+                    f"{patch_text}"
+                )
+
+                def _on_patch_decision(decision: dict[str, Any] | None) -> None:
+                    if not decision:
+                        return
+                    act = decision.get("action")
+                    if act == "applied":
+                        task = asyncio.create_task(
+                            self._append_notice(f"Patch applied: {decision.get('patch_path')}", level="info")
+                        )
+                        self._inflight_tasks.add(task)
+                        task.add_done_callback(self._inflight_tasks.discard)
+                    elif act == "insert_summary":
+                        ta = self.query_one("#prompt-input", PromptTextArea)
+                        s_txt = str(decision.get("summary") or "")
+                        ta.text = (ta.text.rstrip() + "\n\n" + s_txt).strip() if ta.text.strip() else s_txt
+                        ta.focus()
+
+                self.push_screen(
+                    DiffPreviewModal(
+                        f"Worktree Patch Review — {question[:48]}",
+                        preview_body,
+                        lang=self.lang,
+                        patch_path=patch_path,
+                        repo_root=self.client_config.cwd,
+                        summary=summary,
+                    ),
+                    callback=_on_patch_decision,
+                )
+            except Exception as exc:
+                await self._append_notice(t(self.lang, "delegate_failed", err=exc), level="err")
+            finally:
+                self._set_working(False)
+                self._maybe_trigger_quota_sync(min_interval_s=60.0)
+            return
+
+        # Default fallback: `api` (Gemini API Flash-Lite MCP subagent)
         svc = self._get_configured_subagents_service()
         if svc is None:
             await self._append_notice(
@@ -2166,7 +2279,6 @@ class MainWorkspaceControllerMixin:
             return
         self._set_working(True, t(self.lang, "delegate_running"))
         try:
-            sid = self.registry.active_session_id or self.client.active_session_id
             report = await svc.research_repo(
                 question,
                 scope_paths=scope_paths or None,

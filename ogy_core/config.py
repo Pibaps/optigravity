@@ -44,6 +44,9 @@ class OgyConfig:
     subagents_max_steps: int = 8
     subagents_timeout_s: float = 45.0
     subagents_worktree_enabled: bool = False
+    orchestrator_auto_rotate_red_zone: bool = False
+    orchestrator_max_subagent_depth: int = 2
+    orchestrator_default_delegate_backend: str = "auto"
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -91,6 +94,7 @@ def load_config(config_path: Path | None = None) -> OgyConfig:
     budget_cfg = data.get("budget", {}) if isinstance(data.get("budget"), dict) else {}
     tui_cfg = data.get("tui", {}) if isinstance(data.get("tui"), dict) else {}
     sub_cfg = data.get("subagents", {}) if isinstance(data.get("subagents"), dict) else {}
+    orch_cfg = data.get("orchestrator", {}) if isinstance(data.get("orchestrator"), dict) else {}
 
     env_db = os.environ.get("OGY_DB_PATH", "").strip()
     if env_db:
@@ -133,6 +137,9 @@ def load_config(config_path: Path | None = None) -> OgyConfig:
     priv_raw = str(sub_cfg.get("privacy_mode", "tier1_only")).strip().lower()
     subagents_privacy_mode = priv_raw if priv_raw in ("tier1_only", "free_first", "disabled") else "tier1_only"
 
+    backend_raw = str(orch_cfg.get("default_delegate_backend", "auto")).strip().lower()
+    orch_backend = backend_raw if backend_raw in ("auto", "agy-p", "api") else "auto"
+
     return OgyConfig(
         config_path=cfg_path,
         db_path=db_path,
@@ -164,5 +171,8 @@ def load_config(config_path: Path | None = None) -> OgyConfig:
         subagents_max_steps=max(1, int(sub_cfg.get("max_steps", 8))),
         subagents_timeout_s=max(5.0, float(sub_cfg.get("timeout_s", 45.0))),
         subagents_worktree_enabled=bool(sub_cfg.get("worktree_enabled", False)),
+        orchestrator_auto_rotate_red_zone=bool(orch_cfg.get("auto_rotate_red_zone", False)),
+        orchestrator_max_subagent_depth=max(1, int(orch_cfg.get("max_subagent_depth", 2))),
+        orchestrator_default_delegate_backend=orch_backend,
         raw=data,
     )

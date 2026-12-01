@@ -157,6 +157,12 @@ class SessionOrchestrator:
 
         return proposals
 
+    def should_auto_rotate(self, state: SessionTelemetryState) -> bool:
+        """Return True when opt-in `orchestrator.auto_rotate_red_zone` is enabled and session is in Red Zone."""
+        if not self.ogy_config.orchestrator_auto_rotate_red_zone:
+            return False
+        return state.assess_health().zone == "red"
+
     async def execute_rotation(
         self,
         client: Any,

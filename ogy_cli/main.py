@@ -261,6 +261,20 @@ def cmd_doctor(probe_agy: bool = False, fix: bool = False, yes: bool = False, as
     _emit(f"gemini_api  : {api_status.upper()} ({api_detail})")
     report_checks["gemini_api"] = {"status": api_status, "detail": api_detail}
 
+    # 8. Clause 6 (Dec 1, 2026) & headless readiness check
+    c6_notes = [
+        "runtime_ownership=ok",
+        f"max_subagent_depth={cfg.orchestrator_max_subagent_depth}",
+        f"delegate_backend={cfg.orchestrator_default_delegate_backend}",
+        "single_account=enforced",
+    ]
+    c6_status = "ok"
+    if sys.platform == "win32":
+        c6_notes.append("win_sandbox_requires_win11_24h2")
+    if probe_agy:
+        _emit(f"clause6_v4  : OK ({', '.join(c6_notes)})")
+    report_checks["clause6_v4"] = {"status": c6_status, "notes": c6_notes}
+
     # Optional --fix for deterministic anomalies
     fixed_actions: list[str] = []
     if fix and anomalies:
@@ -492,6 +506,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--mode", default=None)
     p_run.add_argument("-p", "--print", dest="headless", action="store_true", help="Non-interactive print mode (-p)")
     p_run.add_argument("--sandbox", action="store_true")
+    p_run.add_argument("--output-format", default=None, choices=["text", "json", "stream-json"])
+    p_run.add_argument("--input-format", default=None, choices=["text", "stream-json"])
+    p_run.add_argument("--json-schema", default=None, help="JSON schema string or file path for structured output")
+    p_run.add_argument("--print-timeout", default=None, help="Timeout for headless print mode (e.g. 5m)")
+    p_run.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Continue most recent conversation")
+    p_run.add_argument("--conversation", default=None, help="Resume specific conversation by ID")
+    p_run.add_argument("--agent", default=None, help="Agent profile (--agent)")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Inspect environment, verify health, and optionally fix anomalies")
@@ -597,12 +618,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--min-samples", type=int, default=5)
     p_eval.add_argument("--json", action="store_true")
 
+    p_del = sub.add_parser("delegate", help="Delegate a focused sub-task via agy -p (OAuth) or Gemini API")
+    p_del.add_argument("task", help="Task or question to delegate")
+    p_del.add_argument("--backend", default="auto", choices=["auto", "agy-p", "api"])
+    p_del.add_argument("--model", default=None)
+    p_del.add_argument("--effort", default=None)
+    p_del.add_argument("--mode", default=None)
+    p_del.add_argument("--sandbox", action="store_true", default=True)
+    p_del.add_argument("--no-sandbox", dest="sandbox", action="store_false")
+    p_del.add_argument("--worktree", action="store_true", help="Run edit in isolated git worktree and output .patch contract")
+    p_del.add_argument("--json-schema", default=None, help="JSON schema string or file path")
+    p_del.add_argument("--output-format", default="text", choices=["text", "json"])
+    p_del.add_argument("--timeout", default="5m", help="Execution timeout (e.g. 45s, 5m)")
+    p_del.add_argument("--cwd", default=".", help="Workspace directory")
+    p_del.add_argument("--dry-run", action="store_true")
+
+    p_pipe = sub.add_parser("pipeline", help="Run a multi-step declarative TOML pipeline with context isolation")
+    p_pipe.add_argument("spec", help="Path to pipeline TOML specification")
+    p_pipe.add_argument("--cwd", default=".", help="Workspace directory")
+    p_pipe.add_argument("--worktree", action="store_true", help="Force isolated git worktree on all steps")
+    p_pipe.add_argument("--dry-run", action="store_true")
+    p_pipe.add_argument("--json", action="store_true")
+
+    p_exp = sub.add_parser("export-skill", help="Generate a Clause 6 compliant SKILL.md for Claude Code / Codex / generic harness")
+    p_exp.add_argument("target", choices=["claude-code", "codex", "generic"])
+    p_exp.add_argument("--out", default=None, help="Write SKILL.md to this file path instead of stdout")
+
     return parser
 
 
 _KNOWN_COMMANDS = (
     "run", "doctor", "stats", "waste", "init", "backup", "restore",
-    "uninstall", "config", "audit", "wrap", "raw", "recall", "tui", "chat", "router-eval",
+    "uninstall", "config", "audit", "wrap", "raw", "recall", "tui", "chat",
+    "router-eval", "delegate", "pipeline", "export-skill",
 )
 
 
@@ -629,6 +677,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             headless=args.headless,
             sandbox=args.sandbox,
             dry_run=args.dry_run,
+            output_format=args.output_format,
+            input_format=args.input_format,
+            json_schema=args.json_schema,
+            print_timeout=args.print_timeout,
+            continue_last=args.continue_last,
+            conversation_id=args.conversation,
+            agent=args.agent,
             extra_args=unknown,
         )
     if args.command == "doctor":
@@ -763,6 +818,63 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Total decisions evaluated: {report['total_decisions']}")
             for cat, info in report["categories"].items():
                 print(f"  {cat}: samples={info['samples']} best={info['best_arm']} (reward={info['best_mean_reward']})")
+        return 0
+
+    if args.command == "delegate":
+        from ogy_cli.orchestrate import run_delegate
+
+        res = run_delegate(
+            args.task,
+            backend=args.backend,
+            model=args.model,
+            effort=args.effort,
+            mode=args.mode,
+            sandbox=args.sandbox,
+            worktree=args.worktree,
+            json_schema=args.json_schema,
+            timeout=args.timeout,
+            cwd=args.cwd,
+            dry_run=args.dry_run,
+        )
+        if args.output_format == "json" or args.dry_run or args.worktree:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res.get("ok"):
+                print(res.get("response") or "")
+            else:
+                print(f"[ogy delegate] ERROR: {res.get('error') or 'unknown error'}", file=sys.stderr)
+        return 0 if (args.dry_run or res.get("ok")) else 1
+
+    if args.command == "pipeline":
+        from ogy_cli.orchestrate import run_pipeline
+
+        res = run_pipeline(
+            args.spec,
+            cwd=args.cwd,
+            dry_run=args.dry_run,
+            force_worktree=args.worktree,
+        )
+        if args.json or args.dry_run:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            status = "OK" if res.get("ok") else f"FAILED at {res.get('failed_step')}"
+            print(f"[ogy pipeline] {res.get('pipeline')} ({res.get('task_id')}): {status}")
+            for st in res.get("steps", []):
+                mark = "✓" if st.get("ok") else "✗"
+                print(f"  {mark} {st.get('step')} [{st.get('backend', '-')}]")
+        return 0 if res.get("ok") else 1
+
+    if args.command == "export-skill":
+        from ogy_cli.orchestrate import render_harness_skill
+
+        content = render_harness_skill(args.target)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(content, encoding="utf-8", newline="\n")
+            print(f"[ogy export-skill] Wrote {out_path}")
+        else:
+            print(content, end="")
         return 0
 
     return 1

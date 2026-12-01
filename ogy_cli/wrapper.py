@@ -48,6 +48,13 @@ def build_agy_args(
     headless: bool = False,
     sandbox: bool = False,
     settings_path: Path | str | None = None,
+    output_format: str | None = None,
+    input_format: str | None = None,
+    json_schema: str | None = None,
+    print_timeout: str | None = None,
+    continue_last: bool = False,
+    conversation_id: str | None = None,
+    agent: str | None = None,
     extra_args: Sequence[str] = (),
 ) -> list[str]:
     """Build official agy CLI flags (never --permission-mode or -m; supports --settings in isolated mode)."""
@@ -60,10 +67,24 @@ def build_agy_args(
         args.extend(["--effort", decision.effort])
     if decision.mode and not (headless and decision.mode == "plan" and decision.stage != "manual_override"):
         args.extend(["--mode", decision.mode])
+    if agent:
+        args.extend(["--agent", agent])
     if sandbox:
         args.append("--sandbox")
+    if input_format:
+        args.extend(["--input-format", input_format])
+    if output_format:
+        args.extend(["--output-format", output_format])
+    if json_schema:
+        args.extend(["--json-schema", json_schema])
+    if print_timeout:
+        args.extend(["--print-timeout", print_timeout])
+    if continue_last:
+        args.append("--continue")
+    elif conversation_id:
+        args.extend(["--conversation", conversation_id])
     args.extend(extra_args)
-    if prompt:
+    if prompt and input_format != "stream-json":
         args.extend(["-p" if headless else "-i", prompt])
     return args
 
@@ -77,6 +98,13 @@ def run_agy(
     headless: bool = False,
     sandbox: bool = False,
     dry_run: bool = False,
+    output_format: str | None = None,
+    input_format: str | None = None,
+    json_schema: str | None = None,
+    print_timeout: str | None = None,
+    continue_last: bool = False,
+    conversation_id: str | None = None,
+    agent: str | None = None,
     extra_args: Sequence[str] = (),
 ) -> int:
     """Route the prompt via Stage 1/2, set env vars, and launch agy with direct TTY inheritance."""
@@ -136,6 +164,13 @@ def run_agy(
         headless=headless,
         sandbox=sandbox,
         settings_path=settings_path,
+        output_format=output_format,
+        input_format=input_format,
+        json_schema=json_schema,
+        print_timeout=print_timeout,
+        continue_last=continue_last,
+        conversation_id=conversation_id,
+        agent=agent,
         extra_args=extra_args,
     )
 
