@@ -347,3 +347,184 @@ def test_wrapper_headless_flags_and_doctor_clause6_and_config(capsys: pytest.Cap
     orch = SessionOrchestrator(ogy_config=cfg)
     st = SessionTelemetryState(session_id="s1", context_tokens=130_000, turn_count=20)
     assert orch.should_auto_rotate(st) is True
+
+
+def test_run_agy_headless_text_and_error_exit(tmp_path: Path, fake_agy_headless: list[str]) -> None:
+    cfg = load_config()
+    ok_res = run_agy_headless(
+        "plain text ping",
+        cfg=cfg,
+        cwd=tmp_path,
+        output_format="text",
+        agy_bin=fake_agy_headless,
+        persist=False,
+    )
+    assert ok_res.ok and ok_res.response.strip() == "OK:plain text ping"
+
+    err_res = run_agy_headless(
+        "FAIL_ME now",
+        cfg=cfg,
+        cwd=tmp_path,
+        output_format="stream-json",
+        agy_bin=fake_agy_headless,
+        persist=False,
+    )
+    assert not err_res.ok
+    assert err_res.status == "ERROR"
+    assert err_res.exit_code == 1
+    assert "forced failure" in err_res.error
+
+
+def test_run_agy_headless_timeout_and_missing_binary(tmp_path: Path) -> None:
+    cfg = load_config()
+    slow_script = tmp_path / "slow_agy.py"
+    slow_script.write_text("import time; time.sleep(10)\n", encoding="utf-8")
+
+    t_res = run_agy_headless(
+        "slow",
+        cfg=cfg,
+        cwd=tmp_path,
+        output_format="text",
+        timeout_s=0.3,
+        agy_bin=[sys.executable, str(slow_script)],
+        persist=False,
+    )
+    assert not t_res.ok and t_res.status == "INTERRUPTED" and t_res.exit_code == 124
+
+    m_res = run_agy_headless(
+        "missing",
+        cfg=cfg,
+        cwd=tmp_path,
+        agy_bin=str(tmp_path / "does_not_exist_agy_bin"),
+        persist=False,
+    )
+    assert not m_res.ok and m_res.status == "ERROR" and "Failed to launch" in m_res.error
+
+
+@pytest.mark.asyncio
+async def test_arun_agy_headless_timeout_and_cancellation(tmp_path: Path) -> None:
+    import asyncio
+
+    cfg = load_config()
+    slow_script = tmp_path / "slow_async_agy.py"
+    slow_script.write_text("import time; time.sleep(10)\n", encoding="utf-8")
+
+    t_res = await arun_agy_headless(
+        "slow",
+        cfg=cfg,
+        cwd=tmp_path,
+        output_format="stream-json",
+        timeout_s=0.3,
+        agy_bin=[sys.executable, str(slow_script)],
+        persist=False,
+    )
+    assert not t_res.ok and t_res.status == "INTERRUPTED" and t_res.exit_code == 124
+
+    task = asyncio.create_task(
+        arun_agy_headless(
+            "cancel me",
+            cfg=cfg,
+            cwd=tmp_path,
+            output_format="stream-json",
+            timeout_s=10.0,
+            agy_bin=[sys.executable, str(slow_script)],
+            persist=False,
+        )
+    )
+    await asyncio.sleep(0.15)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_headless_usage_delta_clamps_negative_and_handles_none() -> None:
+    empty = HeadlessUsage.from_dict(None)
+    assert empty == HeadlessUsage(0, 0, 0, 0, 0)
+    prev = HeadlessUsage(input_tokens=500, output_tokens=100, thinking_tokens=50, cache_read_tokens=200, total_tokens=650)
+    smaller = HeadlessUsage(input_tokens=100, output_tokens=20, thinking_tokens=0, cache_read_tokens=50, total_tokens=120)
+    assert smaller.delta_from(prev) == HeadlessUsage(0, 0, 0, 0, 0)
+
+
+def test_build_headless_args_isolated_settings_and_orchestrator_effort() -> None:
+    args = build_headless_args(
+        prompt="hi",
+        model="orchestrator",
+        effort="high",
+        conversation_id="conv-xyz",
+        settings_path="/tmp/iso/settings.json",
+    )
+    assert "--settings" in args and "/tmp/iso/settings.json" in args
+    assert "--conversation" in args and "conv-xyz" in args
+    assert "--continue" not in args
+    assert "--effort" not in args  # orchestrator omits --effort
+
+
+def test_recursion_guard_invalid_env_and_custom_limit(
+    monkeypatch: pytest.MonkeyPatch, fake_agy_headless: list[str]
+) -> None:
+    from ogy_core.headless import check_recursion_guard, current_subagent_depth
+
+    monkeypatch.setenv("OGY_SUBAGENT_DEPTH", "not-an-int")
+    assert current_subagent_depth() == 0
+
+    cfg = load_config()
+    cfg.orchestrator_max_subagent_depth = 1
+    monkeypatch.setenv("OGY_SUBAGENT_DEPTH", "1")
+    with pytest.raises(RecursionLimitError):
+        check_recursion_guard(cfg)
+
+
+def test_resolve_backend_auto_prefers_api_when_quota_low_and_key_present(
+    monkeypatch: pytest.MonkeyPatch, fake_agy_headless: list[str]
+) -> None:
+    monkeypatch.setattr(GeminiApiBackend, "is_available", lambda self, cfg=None: True)
+
+    low_q = resolve_backend("auto", read_only=True, remaining_quota_fraction=0.10, agy_bin=fake_agy_headless)
+    assert low_q.name == "api"
+
+    high_q = resolve_backend("auto", read_only=True, remaining_quota_fraction=0.80, agy_bin=fake_agy_headless)
+    assert high_q.name == "agy-p"
+
+    edit_task = resolve_backend("auto", read_only=False, remaining_quota_fraction=0.05, agy_bin=fake_agy_headless)
+    assert edit_task.name == "agy-p"
+
+    forced_api = resolve_backend("api", read_only=True, agy_bin=fake_agy_headless)
+    assert forced_api.name == "api"
+
+
+def test_w9_ignores_heavy_or_failed_headless_runs_and_filters_by_session() -> None:
+    cfg = load_config()
+    conn = connect(cfg.db_path, init_schema=True)
+    try:
+        with write_tx(conn):
+            conn.execute(
+                "INSERT INTO sessions (session_id, root_session_id, surface, workspace_path, initial_model, status, started_at) "
+                "VALUES ('s-a', 's-a', 'cli_acp', '/tmp/a', 'gemini-4-hydrogen', 'completed', '2026-12-01T10:00:00.000Z')"
+            )
+            conn.execute(
+                "INSERT INTO sessions (session_id, root_session_id, surface, workspace_path, initial_model, status, started_at) "
+                "VALUES ('s-b', 's-b', 'cli_acp', '/tmp/b', 'gemini-4-hydrogen', 'completed', '2026-12-01T10:00:00.000Z')"
+            )
+        # Heavy multi-step run -> must NOT trigger W9
+        upsert_subagent_run(
+            conn, run_id="heavy-1", parent_session_id="s-a", tool_name="ogy_delegate",
+            model_id="gemini-4-neon", tier="oauth_headless", step=5, max_steps=5,
+            status="done", input_tokens=40_000, output_tokens=5_000,
+        )
+        # Failed short run -> must NOT trigger W9
+        upsert_subagent_run(
+            conn, run_id="err-1", parent_session_id="s-a", tool_name="ogy_delegate",
+            model_id="gemini-4-neon", tier="oauth_headless", step=1, max_steps=1,
+            status="error", input_tokens=1_000, output_tokens=100,
+        )
+        # Short successful run on s-b -> triggers W9 only when unfiltered or filtered to s-b
+        upsert_subagent_run(
+            conn, run_id="short-b", parent_session_id="s-b", tool_name="ogy_delegate",
+            model_id="gemini-4-neon", tier="oauth_headless", step=1, max_steps=1,
+            status="done", input_tokens=1_500, output_tokens=150,
+        )
+        assert [f for f in detect_waste(conn, session_id="s-a") if f["waste_id"] == 9] == []
+        w9_b = [f for f in detect_waste(conn, session_id="s-b") if f["waste_id"] == 9]
+        assert len(w9_b) == 1 and "short-b" in w9_b[0]["detail"]
+    finally:
+        conn.close()
